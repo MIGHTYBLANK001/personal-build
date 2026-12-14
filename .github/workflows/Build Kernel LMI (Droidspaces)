@@ -1,0 +1,305 @@
+name: Build Kernel (Droidspaces)
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: 'Target Device Code (设备代号)'
+        required: true
+        default: 'lmi'
+        type: choice
+        options:
+          - alioth
+          - apollo
+          - cas
+          - cmi
+          - dagu
+          - elish
+          - enuma
+          - lmi
+          - munch
+          - pipa
+          - psyche
+          - thyme
+          - umi
+      ksu:
+        description: 'Enable KernelSU (ReSukiSU)'
+        required: true
+        type: boolean
+        default: true
+      target_os:
+        description: 'Target OS (目标系统)'
+        required: true
+        type: choice
+        default: 'aosp'
+        options:
+          - aosp
+          - miui
+          - both
+      droidspaces:
+        description: 'Integrate Droidspaces support (config + patches)'
+        required: true
+        type: boolean
+        default: true
+      droidspaces_firewall:
+        description: 'Droidspaces: also enable optional UFW/Fail2ban netfilter options'
+        required: true
+        type: boolean
+        default: true
+      kernel_branch:
+        description: 'Kernel repo branch (内核分支)'
+        required: true
+        type: string
+        default: 'android17-aptusitu'
+
+env:
+  KERNEL_REPO: https://github.com/AstideLabs/android_kernel_xiaomi_sm8250.git
+  DROIDSPACES_REPO: https://github.com/ravindu644/Droidspaces-OSS.git
+  # 留空 = 默认分支最新；填 tag 或分支名可固定版本
+  DROIDSPACES_REF: ''
+  CLANG_URL: https://github.com/ZyCromerZ/Clang/releases/download/16.0.6-20260807-release/Clang-16.0.6-20260807.tar.gz
+
+jobs:
+  build-kernel:
+    name: Build ${{ inputs.device }} | KSU:${{ inputs.ksu }} | OS:${{ inputs.target_os }} | DS:${{ inputs.droidspaces }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+    - name: Set up Environment
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y bc bison build-essential ccache cpio curl flex \
+          git libelf-dev libncurses-dev libssl-dev lz4 patch python-is-python3 \
+          python3 rsync wget xz-utils zip zlib1g-dev
+
+    - name: Cache ccache
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/ccache_mikernel
+        key: ${{ runner.os }}-kernel-ccache-${{ inputs.device }}-${{ github.run_id }}
+        restore-keys: |
+          ${{ runner.os }}-kernel-ccache-${{ inputs.device }}-
+          ${{ runner.os }}-kernel-ccache-
+
+    - name: Setup zyc-clang 16 Toolchain
+      run: |
+        mkdir -p "$HOME/zyc-clang"
+        cd "$HOME/zyc-clang"
+        wget -q "$CLANG_URL" -O clang.tar.gz
+        tar -zxf clang.tar.gz
+        rm -f clang.tar.gz
+        "$HOME/zyc-clang/bin/clang" --version
+
+    - name: Clone kernel source
+      env:
+        KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      run: |
+        git clone --depth 1 --branch "$KERNEL_BRANCH" "$KERNEL_REPO" kernel
+        git -C kernel log -1 --oneline
+
+    - name: Clone Droidspaces
+      if: ${{ inputs.droidspaces }}
+      run: |
+        args=(--depth 1)
+        if [ -n "$DROIDSPACES_REF" ]; then
+          args+=(--branch "$DROIDSPACES_REF")
+        fi
+        git clone "${args[@]}" "$DROIDSPACES_REPO" droidspaces
+        git -C droidspaces log -1 --oneline
+
+    - name: Extract Droidspaces kernel config (non-GKI)
+      if: ${{ inputs.droidspaces }}
+      run: |
+        doc=droidspaces/Documentation/Kernel-Configuration.md
+        if [ ! -f "$doc" ]; then
+          echo "::error::$doc not found, upstream docs layout changed"
+          exit 1
+        fi
+
+        # 取 "Configuring non-GKI kernels" 小节里的 makefile 代码块：
+        # 第 1 块 = 必需配置，第 2 块 = 可选防火墙配置
+        awk -v out="$RUNNER_TEMP/ds_block" '
+          /^## Configuring non-GKI/ {ng=1; next}
+          /^## Configuring GKI/     {ng=0}
+          ng && /^```makefile/      {inb=1; n++; next}
+          ng && /^```/              {inb=0; next}
+          ng && inb                 {print > (out n ".config")}
+        ' "$doc"
+
+        f1="$RUNNER_TEMP/ds_block1.config"
+        for opt in CONFIG_PID_NS=y CONFIG_IPC_NS=y CONFIG_UTS_NS=y CONFIG_DEVTMPFS=y CONFIG_CGROUP_DEVICE=y; do
+          if [ ! -s "$f1" ] || ! grep -q "^${opt}\$" "$f1"; then
+            echo "::error::Extracted Droidspaces config is missing ${opt}; check $doc"
+            exit 1
+          fi
+        done
+
+        echo "Mandatory options: $(grep -cE '^CONFIG_' "$f1")"
+        if [ -s "$RUNNER_TEMP/ds_block2.config" ]; then
+          echo "Firewall options:  $(grep -cE '^CONFIG_' "$RUNNER_TEMP/ds_block2.config")"
+        fi
+
+    - name: Apply Droidspaces kernel patches
+      if: ${{ inputs.droidspaces }}
+      run: |
+        cd kernel
+        KVER=$(make -s kernelversion)
+        echo "Kernel version: $KVER"
+        case "$KVER" in
+          3.*|4.*) ;;
+          *) echo "::error::Kernel $KVER looks like GKI; this workflow only applies the non-GKI recipe"; exit 1 ;;
+        esac
+
+        PATCH_DIR="$GITHUB_WORKSPACE/droidspaces/Documentation/resources/kernel-patches/non-GKI"
+        if [ ! -d "$PATCH_DIR" ]; then
+          echo "::error::$PATCH_DIR not found, upstream layout changed"
+          exit 1
+        fi
+
+        shopt -s nullglob
+        patches=("$PATCH_DIR"/*.patch)
+        if [ ${#patches[@]} -eq 0 ]; then
+          echo "::warning::No patches found in non-GKI directory"
+        fi
+
+        for p in "${patches[@]}"; do
+          name=$(basename "$p")
+          if patch -p1 --dry-run --batch --forward < "$p" >/dev/null 2>&1; then
+            patch -p1 --batch --forward < "$p"
+            echo "[applied]         $name"
+          elif patch -p1 -R --dry-run --batch < "$p" >/dev/null 2>&1; then
+            echo "[already applied] $name"
+          else
+            echo "::error::Patch does not apply cleanly: $name"
+            patch -p1 --dry-run --batch --forward < "$p" || true
+            exit 1
+          fi
+        done
+
+    - name: Merge Droidspaces config into defconfig
+      if: ${{ inputs.droidspaces }}
+      env:
+        DEVICE: ${{ inputs.device }}
+        FIREWALL: ${{ inputs.droidspaces_firewall }}
+      run: |
+        cd kernel
+        DEFCONFIG="arch/arm64/configs/${DEVICE}_defconfig"
+        if [ ! -f "$DEFCONFIG" ]; then
+          echo "::error::$DEFCONFIG not found"
+          exit 1
+        fi
+
+        merge() {
+          local frag="$1" line name val
+          { echo; echo "# ---- Droidspaces: $(basename "$frag") ----"; } >> "$DEFCONFIG"
+          while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            [[ "$line" =~ ^(CONFIG_[A-Za-z0-9_]+)=(.*)$ ]] || continue
+            name="${BASH_REMATCH[1]}"
+            val=$(echo "${BASH_REMATCH[2]}" | sed -E 's/[[:space:]]+(#.*)?$//')
+            # 先删掉 defconfig 里已有的同名项，再追加，避免重复赋值
+            sed -i -E "/^${name}=/d; /^# ${name} is not set\$/d" "$DEFCONFIG"
+            if [ "$val" = "n" ]; then
+              echo "# ${name} is not set" >> "$DEFCONFIG"
+            else
+              echo "${name}=${val}" >> "$DEFCONFIG"
+            fi
+          done < "$frag"
+        }
+
+        merge "$RUNNER_TEMP/ds_block1.config"
+        if [ "$FIREWALL" = "true" ] && [ -s "$RUNNER_TEMP/ds_block2.config" ]; then
+          merge "$RUNNER_TEMP/ds_block2.config"
+        fi
+
+        echo "Droidspaces section appended to $DEFCONFIG:"
+        sed -n '/^# ---- Droidspaces/,$p' "$DEFCONFIG" | head -n 40
+
+    - name: Run Build Script
+      working-directory: kernel
+      env:
+        DEVICE: ${{ inputs.device }}
+        KSU: ${{ inputs.ksu }}
+        TARGET_OS: ${{ inputs.target_os }}
+      run: |
+        chmod +x build_kernel.sh
+
+        ARGS="$DEVICE"
+        if [ "$KSU" = "true" ]; then
+          ARGS="$ARGS ksu"
+        fi
+        if [ "$TARGET_OS" != "both" ]; then
+          ARGS="$ARGS $TARGET_OS"
+        fi
+
+        echo "Executing command: ./build_kernel.sh $ARGS"
+        ./build_kernel.sh $ARGS
+
+    - name: Verify Droidspaces options in final .config
+      if: ${{ inputs.droidspaces }}
+      env:
+        FIREWALL: ${{ inputs.droidspaces_firewall }}
+      run: |
+        cd kernel
+        shopt -s nullglob
+        cfgs=(out_*/.config)
+        if [ ${#cfgs[@]} -eq 0 ]; then
+          echo "::error::No out_*/.config found"
+          exit 1
+        fi
+
+        frags=("$RUNNER_TEMP/ds_block1.config")
+        if [ "$FIREWALL" = "true" ] && [ -s "$RUNNER_TEMP/ds_block2.config" ]; then
+          frags+=("$RUNNER_TEMP/ds_block2.config")
+        fi
+        mapfile -t wanted < <(grep -hE '^CONFIG_[A-Za-z0-9_]+=y$' "${frags[@]}" || true)
+
+        # Droidspaces 文档中标为 Fatal 的选项
+        fatal="NAMESPACES PID_NS UTS_NS IPC_NS SYSVIPC CGROUP_DEVICE DEVTMPFS"
+        rc=0
+        for cfg in "${cfgs[@]}"; do
+          echo "== $cfg =="
+          for o in $fatal; do
+            if ! grep -q "^CONFIG_${o}=y\$" "$cfg"; then
+              echo "::error::[$cfg] required CONFIG_${o} is not enabled in the final config"
+              rc=1
+            fi
+          done
+          missing=0
+          for line in "${wanted[@]}"; do
+            if ! grep -q "^${line}\$" "$cfg"; then
+              echo "::warning::[$cfg] ${line} not in final config (dropped by Kconfig deps or absent on this kernel)"
+              missing=$((missing + 1))
+            fi
+          done
+          echo "optional/other options missing: $missing"
+        done
+        exit $rc
+
+    - name: Upload Flashable ZIP
+      uses: actions/upload-artifact@v7
+      with:
+        name: APTKernel-${{ inputs.device }}-${{ inputs.target_os }}${{ inputs.droidspaces && '-droidspaces' || '' }}-${{ github.run_id }}
+        path: kernel/APTKernel_*.zip
+        compression-level: 0 # 已经被 zip 压缩过，无需再二次压缩
+
+    - name: Collect final .config files
+      if: ${{ always() }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/configs"
+        for d in kernel/out_*; do
+          [ -f "$d/.config" ] && cp "$d/.config" "$RUNNER_TEMP/configs/$(basename "$d").config"
+        done
+        true
+
+    - name: Upload final .config (debug)
+      if: ${{ always() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: kernel-config-${{ inputs.device }}-${{ github.run_id }}
+        path: ${{ runner.temp }}/configs/*.config
+        if-no-files-found: ignore
