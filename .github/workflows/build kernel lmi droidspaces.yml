@@ -210,6 +210,27 @@ jobs:
 
         for p in "${patches[@]}"; do
           name=$(basename "$p")
+
+          # 取出补丁改动的目标文件；是否有"新建文件"型改动
+          mapfile -t targets < <(grep -E '^\+\+\+ b/' "$p" | sed -E 's#^\+\+\+ b/##; s#[[:space:]].*$##' || true)
+          creates=0
+          if grep -q '^--- /dev/null' "$p"; then
+            creates=1
+          fi
+
+          # 目标文件在这份内核里一个都不存在（例如 xt_qtaguid 已被移除）→ 补丁不适用，跳过
+          existing=0
+          for t in "${targets[@]}"; do
+            if [ -e "$t" ]; then
+              existing=$((existing + 1))
+            fi
+          done
+          if [ "$creates" -eq 0 ] && [ "${#targets[@]}" -gt 0 ] && [ "$existing" -eq 0 ]; then
+            echo "[skipped]         $name (not applicable, files not in this kernel: ${targets[*]})"
+            echo "::notice::Skipped $name: target files not present in this kernel"
+            continue
+          fi
+
           if patch -p1 --dry-run --batch --forward < "$p" >/dev/null 2>&1; then
             patch -p1 --batch --forward < "$p"
             echo "[applied]         $name"
