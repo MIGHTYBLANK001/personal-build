@@ -55,7 +55,7 @@ on:
 env:
   KERNEL_REPO: https://github.com/AstideLabs/android_kernel_xiaomi_sm8250.git
   DROIDSPACES_REPO: https://github.com/ravindu644/Droidspaces-OSS.git
-  # 留空 = 默认分支最新；填 tag 或分支名可固定版本
+  # 留空 = 默认分支最新；填 tag 或分支名可固定版本（例如 v7.3.0）
   DROIDSPACES_REF: ''
   CLANG_URL: https://github.com/ZyCromerZ/Clang/releases/download/16.0.6-20260807-release/Clang-16.0.6-20260807.tar.gz
 
@@ -120,28 +120,70 @@ jobs:
           exit 1
         fi
 
-        # 取 "Configuring non-GKI kernels" 小节里的 makefile 代码块：
-        # 第 1 块 = 必需配置，第 2 块 = 可选防火墙配置
-        awk -v out="$RUNNER_TEMP/ds_block" '
-          /^## Configuring non-GKI/ {ng=1; next}
-          /^## Configuring GKI/     {ng=0}
-          ng && /^```makefile/      {inb=1; n++; next}
-          ng && /^```/              {inb=0; next}
-          ng && inb                 {print > (out n ".config")}
-        ' "$doc"
+        # 把文档里的围栏代码块逐个拆成文件，不依赖围栏语言标签。
+        # $1 = section：只看标题含 non-GKI 的二级小节；all：整份文档
+        extract() {
+          rm -f "$RUNNER_TEMP"/ds_blk_*.config
+          awk -v out="$RUNNER_TEMP/ds_blk_" -v scope="$1" '
+            BEGIN { ng = (scope == "all") }
+            !inb && /^## / { ng = (scope == "all") || ($0 ~ /[Nn]on-?GKI/) }
+            /^```/ { if (inb) { inb = 0 } else { inb = 1; n++ }; next }
+            ng && inb { print > (out n ".config") }
+          ' "$doc"
+        }
+
+        # 按内容识别：含 CONFIG_PID_NS=y 的最大块 = 必需配置；
+        # 含 CONFIG_IP_SET=y 但不含 PID_NS 的块 = 可选防火墙配置
+        mand=""; fw=""
+        pick() {
+          local f c best=0
+          mand=""; fw=""
+          for f in "$RUNNER_TEMP"/ds_blk_*.config; do
+            [ -e "$f" ] || continue
+            c=$(grep -cE '^CONFIG_' "$f" || true)
+            if grep -q '^CONFIG_PID_NS=y' "$f"; then
+              if [ "$c" -gt "$best" ]; then best=$c; mand=$f; fi
+            elif grep -q '^CONFIG_IP_SET=y' "$f"; then
+              fw=$f
+            fi
+          done
+        }
+
+        extract section
+        pick
+        if [ -z "$mand" ]; then
+          echo "::warning::Non-GKI section not found, scanning the whole document"
+          extract all
+          pick
+        fi
+
+        if [ -z "$mand" ]; then
+          echo "::error::Could not find the Droidspaces required-options block in $doc"
+          echo "--- headings ---"
+          grep -nE '^#{1,4} ' "$doc" || true
+          echo "--- fence lines ---"
+          grep -nE '^```' "$doc" || true
+          exit 1
+        fi
+
+        cp "$mand" "$RUNNER_TEMP/ds_block1.config"
+        if [ -n "$fw" ]; then
+          cp "$fw" "$RUNNER_TEMP/ds_block2.config"
+        else
+          : > "$RUNNER_TEMP/ds_block2.config"
+          echo "::warning::Optional UFW/Fail2ban block not found in the docs"
+        fi
 
         f1="$RUNNER_TEMP/ds_block1.config"
         for opt in CONFIG_PID_NS=y CONFIG_IPC_NS=y CONFIG_UTS_NS=y CONFIG_DEVTMPFS=y CONFIG_CGROUP_DEVICE=y; do
-          if [ ! -s "$f1" ] || ! grep -q "^${opt}\$" "$f1"; then
+          if ! grep -q "^${opt}\$" "$f1"; then
             echo "::error::Extracted Droidspaces config is missing ${opt}; check $doc"
             exit 1
           fi
         done
 
         echo "Mandatory options: $(grep -cE '^CONFIG_' "$f1")"
-        if [ -s "$RUNNER_TEMP/ds_block2.config" ]; then
-          echo "Firewall options:  $(grep -cE '^CONFIG_' "$RUNNER_TEMP/ds_block2.config")"
-        fi
+        echo "Firewall options:  $(grep -cE '^CONFIG_' "$RUNNER_TEMP/ds_block2.config" || true)"
 
     - name: Apply Droidspaces kernel patches
       if: ${{ inputs.droidspaces }}
